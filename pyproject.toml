@@ -1,0 +1,121 @@
+[build-system]
+requires = ["maturin>=0.14.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "watchfiles"
+requires-python = ">=3.10"
+description = "Simple, modern and high performance file watching and code reload in python."
+authors = [{ name = "Samuel Colvin", email = "s@muelcolvin.com" }]
+dependencies = ["anyio>=3.0.0"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Environment :: MacOS X",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Filesystems",
+    "Framework :: AnyIO",
+]
+dynamic = ["license", "readme", "version"]
+
+[project.scripts]
+watchfiles = "watchfiles.cli:cli"
+
+[project.urls]
+Homepage = "https://github.com/samuelcolvin/watchfiles"
+Documentation = "https://watchfiles.helpmanual.io"
+Funding = "https://github.com/sponsors/samuelcolvin"
+Source = "https://github.com/samuelcolvin/watchfiles"
+Changelog = "https://github.com/samuelcolvin/watchfiles/releases"
+
+[dependency-groups]
+dev = [
+    "coverage>=7.6.10",
+    "dirty-equals>=0.8.0",
+    "maturin>=1.8.1",
+    "pytest>=7.4.4",
+    "pytest-mock>=3.14.0",
+    "pytest-pretty>=1.2.0",
+    "pytest-timeout>=2.3.1",
+]
+lint = ["mypy>=1.14.1", "ruff>=0.9.0", "trio>=0.28.0"]
+docs = [
+    "mdx-include>=1.4.2",
+    "mkdocs>=1.6.1",
+    "mkdocs-material>=9.5.49",
+    "mkdocstrings[python]>=0.25.1",
+]
+
+[tool.uv]
+# only use package versions that have been published for at least 7 days
+exclude-newer = "7 days"
+
+[tool.maturin]
+module-name = "watchfiles._rust_notify"
+bindings = "pyo3"
+
+[tool.pytest.ini_options]
+testpaths = "tests"
+log_format = "%(name)s %(levelname)s: %(message)s"
+filterwarnings = "error"
+timeout = 10
+
+[tool.coverage.run]
+source = ["watchfiles"]
+branch = true
+
+[tool.coverage.report]
+precision = 2
+exclude_lines = [
+    "pragma: no cover",
+    "raise NotImplementedError",
+    "raise NotImplemented",
+    "if TYPE_CHECKING:",
+    "@overload",
+]
+omit = ["*/__main__.py"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+extend-select = [
+    "Q",      # https://docs.astral.sh/ruff/rules/#flake8-quotes-q
+    "RUF100", # https://docs.astral.sh/ruff/rules/unused-noqa/
+    "I",      # https://docs.astral.sh/ruff/rules/#isort-i
+    "FA",     # https://docs.astral.sh/ruff/rules/#flake8-future-annotations-fa
+]
+flake8-quotes = { inline-quotes = "single", multiline-quotes = "double" }
+mccabe = { max-complexity = 14 }
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.format]
+docstring-code-format = true
+quote-style = "single"
+
+[tool.mypy]
+strict = true
+warn_return_any = false
+show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = ["trio.*"]
+ignore_missing_imports = true
