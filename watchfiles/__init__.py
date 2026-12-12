@@ -1,5 +1,12 @@
 from .filters import BaseFilter, DefaultFilter, PythonFilter
-from .main import Change, awatch, watch
+from .main import (
+    Change,
+    RootStatus,
+    RootWatchMode,
+    WatchController,
+    awatch,
+    watch,
+)
 from .run import arun_process, run_process
 from .version import VERSION
 
@@ -10,6 +17,9 @@ __all__ = (
     'Change',
     'DefaultFilter',
     'PythonFilter',
+    'RootStatus',
+    'RootWatchMode',
+    'WatchController',
     'arun_process',
     'awatch',
     'run_process',

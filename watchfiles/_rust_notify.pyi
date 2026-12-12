@@ -76,6 +76,46 @@ class RustNotify:
         * `'stop'` string, if the `stop_event` was set
         * `'timeout'` string, if `timeout_ms` was exceeded
         """
+    def watch_mode(self, path: str) -> str:
+        """
+        Return the watch mode currently in effect for one watched root, either `'native'` or
+        `'poll'`. A native watcher that could not be created falls back to `'poll'`.
+
+        Raises:
+            ValueError: if `path` is not one of the watched roots.
+        """
+    def watch_modes(self) -> list[tuple[str, str]]:
+        """Return `(path, mode)` pairs for every watched root."""
+    def set_watch_mode(self, path: str, force_polling: bool) -> str:
+        """
+        Replace the watcher of a single root at runtime, returning the mode now in effect
+        (`'native'` or `'poll'`). The replacement is built before the old watcher is dropped and
+        other roots keep their watcher threads throughout. Events already queued by the old
+        watcher, together with the fresh snapshot taken by the new one, ensure the net stable
+        changes are still delivered.
+
+        Raises:
+            ValueError: if `path` is not one of the watched roots.
+            RuntimeError: if the watcher has been closed.
+        """
+    def pause_polling(self, path: str) -> None:
+        """
+        Stop the poll thread of a root that is polling, so its directory reads and notifications
+        pause until [`resume_polling`][watchfiles._rust_notify.RustNotify.resume_polling] is
+        called. Native watchers cannot be paused.
+
+        Raises:
+            ValueError: if `path` is not one of the watched roots.
+            RuntimeError: if the root uses native notifications or the watcher is closed.
+        """
+    def resume_polling(self, path: str) -> None:
+        """
+        Recreate a paused polling watcher. It takes a fresh directory snapshot, so the next
+        scans emit the net additions, modifications and deletions that settled while reads were
+        paused; intermediate states that disappeared are not replayed.
+        """
+    def is_polling_paused(self, path: str) -> bool:
+        """Whether directory reads of a polling root are currently paused."""
     def __enter__(self) -> Self:
         """
         Does nothing, but allows `RustNotify` to be used as a context manager.

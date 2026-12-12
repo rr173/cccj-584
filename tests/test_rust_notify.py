@@ -34,7 +34,9 @@ def test_add_non_recursive(test_dir: Path):
 
 def test_close(test_dir: Path):
     watcher = RustNotify([str(test_dir)], True, False, 0, True, False)
-    assert repr(watcher).startswith('RustNotify(Recommended(\n')
+    r = repr(watcher)
+    # native inotify-backed watcher on linux; only assert the stable wrapper/type facts
+    assert r.startswith('RustNotify(') and 'INotifyWatcher' in r
 
     watcher.close()
 
@@ -302,14 +304,16 @@ def test_polling(test_dir: Path):
 def test_not_polling_repr(test_dir: Path):
     watcher = RustNotify([str(test_dir)], True, False, 123, True, False)
     r = repr(watcher)
-    assert r.startswith('RustNotify(Recommended(\n')
+    assert r.startswith('RustNotify(')
+    assert 'PollWatcher' not in r
+    assert 'INotifyWatcher' in r
 
 
 def test_polling_repr(test_dir: Path):
     watcher = RustNotify([str(test_dir)], True, True, 123, True, False)
     r = repr(watcher)
-    assert r.startswith('RustNotify(Poll(\n    PollWatcher {\n')
-    assert 'delay: Some( 123ms, )' in re.sub(r'\s+', ' ', r)
+    assert 'PollWatcher' in r
+    assert '123ms' in re.sub(r'\s+', ' ', r)
 
 
 @skip_unless_linux

@@ -1,18 +1,29 @@
 import logging
 import os
+import queue
 import sys
+import threading
 import warnings
 from collections.abc import AsyncGenerator, Callable, Generator
+from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import anyio
 
 from ._rust_notify import RustNotify
 from .filters import DefaultFilter
 
-__all__ = 'Change', 'FileChange', 'awatch', 'watch'
+__all__ = (
+    'Change',
+    'FileChange',
+    'RootStatus',
+    'RootWatchMode',
+    'WatchController',
+    'awatch',
+    'watch',
+)
 logger = logging.getLogger('watchfiles.main')
 
 
@@ -38,11 +49,15 @@ A tuple representing a file change, first element is a [`Change`][watchfiles.Cha
 of the file or directory that changed.
 """
 
+QueueMessage = tuple[str, str, Any]
+"""A `(root_path, kind, payload)` message passed from a per-root watcher thread to the async loop."""
+
 if TYPE_CHECKING:
     import asyncio
     from typing import Protocol
 
     import trio
+    from typing_extensions import Self
 
     AnyEvent = anyio.Event | asyncio.Event | trio.Event
 
@@ -165,6 +180,7 @@ async def awatch(  # C901
     poll_delay_ms: int = 300,
     recursive: bool = True,
     ignore_permission_denied: bool | None = None,
+    controller: 'WatchController | None' = None,
 ) -> AsyncGenerator[set[FileChange], None]:
     """
     Asynchronous equivalent of [`watch`][watchfiles.watch] using threads to wait for changes.
@@ -197,6 +213,11 @@ async def awatch(  # C901
             top-level directory, default is `True`.
         ignore_permission_denied: if `True`, will ignore permission denied errors, otherwise will raise them by default.
             Setting the `WATCHFILES_IGNORE_PERMISSION_DENIED` environment variable will set this value too.
+        controller: an optional [`WatchController`][watchfiles.WatchController] which enables querying and
+            changing, while the process keeps running, how each individual root is watched (native notifications
+            or polling), pausing and resuming polling, and waiting for a root to become usable again. Each
+            root keeps its own independent watcher, so switching one root never interrupts notifications for
+            the other roots.
 
     Yields:
         The generator yields sets of [`FileChange`][watchfiles.main.FileChange]s.
@@ -258,6 +279,61 @@ async def awatch(  # C901
     poll_delay_ms = _default_poll_delay_ms(poll_delay_ms)
     ignore_permission_denied = _default_ignore_permission_denied(ignore_permission_denied)
     debug = _default_debug(debug)
+
+    if controller is None:
+        async for changes in _awatch_legacy(
+            paths,
+            watch_filter=watch_filter,
+            debounce=debounce,
+            step=step,
+            stop_event=stop_event_,
+            rust_timeout=rust_timeout,
+            yield_on_timeout=yield_on_timeout,
+            debug=debug,
+            force_polling=force_polling,
+            poll_delay_ms=poll_delay_ms,
+            recursive=recursive,
+            ignore_permission_denied=ignore_permission_denied,
+        ):
+            yield changes
+    else:
+        async with MultiRootWatch(
+            paths,
+            watch_filter=watch_filter,
+            debounce=debounce,
+            step=step,
+            stop_event=stop_event_,
+            rust_timeout=rust_timeout,
+            yield_on_timeout=yield_on_timeout,
+            debug=debug,
+            force_polling=force_polling,
+            poll_delay_ms=poll_delay_ms,
+            recursive=recursive,
+            ignore_permission_denied=ignore_permission_denied,
+        ) as manager:
+            controller._attach(manager)
+            try:
+                async for changes in manager:
+                    yield changes
+            finally:
+                controller._detach(manager)
+
+
+async def _awatch_legacy(
+    paths: tuple[Path | str, ...],
+    *,
+    watch_filter: Callable[[Change, str], bool] | None,
+    debounce: int,
+    step: int,
+    stop_event: 'AnyEvent',
+    rust_timeout: int | None,
+    yield_on_timeout: bool,
+    debug: bool,
+    force_polling: bool,
+    poll_delay_ms: int,
+    recursive: bool,
+    ignore_permission_denied: bool,
+) -> AsyncGenerator[set[FileChange], None]:
     with RustNotify(
         [str(p) for p in paths], debug, force_polling, poll_delay_ms, recursive, ignore_permission_denied
     ) as watcher:
@@ -267,9 +343,9 @@ async def awatch(  # C901
         while True:
             async with anyio.create_task_group() as tg:
                 try:
-                    raw_changes = await anyio.to_thread.run_sync(watcher.watch, debounce, step, timeout, stop_event_)
+                    raw_changes = await anyio.to_thread.run_sync(watcher.watch, debounce, step, timeout, stop_event)
                 except (CancelledError, KeyboardInterrupt):
-                    stop_event_.set()
+                    stop_event.set()
                     # suppressing KeyboardInterrupt wouldn't stop it getting raised by the top level asyncio.run call
                     raise
                 tg.cancel_scope.cancel()
@@ -291,6 +367,388 @@ async def awatch(  # C901
                     yield changes
                 else:
                     logger.debug('all changes filtered out, raw_changes=%s', raw_changes)
+
+
+class RootWatchMode:
+    """
+    String constants describing how a root is watched, returned by
+    [`WatchController.status`][watchfiles.WatchController.status] and accepted by
+    [`WatchController.set_mode`][watchfiles.WatchController.set_mode].
+    """
+
+    native = 'native'
+    """Native file system notifications (inotify/FSEvents/ReadDirectoryChangesW)."""
+
+    poll = 'poll'
+    """Periodic directory scans (`PollWatcher`)."""
+
+
+@dataclass(frozen=True)
+class RootStatus:
+    """
+    Runtime status of a single watched root.
+
+    Attributes:
+        path: the root path as passed to [`awatch`][watchfiles.awatch].
+        mode: one of [`RootWatchMode`][watchfiles.RootWatchMode], the backend currently in effect.
+        paused: whether directory reads are currently paused, which is only possible while polling.
+        active: whether the root has proven itself usable since its last mode change or resume;
+            see [`WatchController.wait_until_active`][watchfiles.WatchController.wait_until_active].
+    """
+
+    path: str
+    mode: str
+    paused: bool
+    active: bool
+
+
+class WatchController:
+    """
+    Runtime handle for an [`awatch`][watchfiles.awatch] call watching several roots.
+
+    Pass an instance as the `controller` argument of `awatch`. While the service process keeps
+    running and the original `async for` subscription stays open, the on-call operator can:
+
+    * list the watched roots and query how each one is currently watched
+      ([`statuses`][watchfiles.WatchController.statuses], [`status`][watchfiles.WatchController.status]);
+    * switch a single root between native notifications and polling
+      ([`set_mode`][watchfiles.WatchController.set_mode] / [`use_polling`][watchfiles.WatchController.use_polling]
+      / [`use_native_notifications`][watchfiles.WatchController.use_native_notifications]), without
+      rebuilding the watchers of the other roots;
+    * wait until a switched or resumed root has proven itself usable
+      ([`wait_until_active`][watchfiles.WatchController.wait_until_active]);
+    * pause and resume the directory reads of a polling root
+      ([`pause_polling`][watchfiles.WatchController.pause_polling],
+      [`resume_polling`][watchfiles.WatchController.resume_polling]), used to simulate or recover
+      from a volume whose reads are temporarily unavailable.
+
+    All methods are coroutine-safe: blocking work (watcher (re)construction, directory snapshots)
+    runs in worker threads, so the event loop and the watchers of healthy roots keep running.
+    """
+
+    def __init__(self) -> None:
+        self._manager: MultiRootWatch | None = None
+
+    def _attach(self, manager: 'MultiRootWatch') -> None:
+        if self._manager is not None:
+            raise RuntimeError('a WatchController can only be attached to one awatch() at a time')
+        self._manager = manager
+
+    def _detach(self, manager: 'MultiRootWatch') -> None:
+        if self._manager is manager:
+            self._manager = None
+
+    def _require_manager(self) -> 'MultiRootWatch':
+        manager = self._manager
+        if manager is None:
+            raise RuntimeError(
+                'this WatchController is not attached to a running awatch(); '
+                'pass it to awatch(..., controller=...) and iterate before calling it'
+            )
+        return manager
+
+    async def statuses(self) -> tuple[RootStatus, ...]:
+        """Return the current [`RootStatus`][watchfiles.RootStatus] of every watched root."""
+        return await self._require_manager().statuses()
+
+    async def status(self, path: Path | str) -> RootStatus:
+        """Return the current [`RootStatus`][watchfiles.RootStatus] of one watched root."""
+        return await self._require_manager().status(str(path))
+
+    async def set_mode(self, path: Path | str, mode: str) -> RootStatus:
+        """
+        Switch one root to `mode` ([`RootWatchMode.native`][watchfiles.RootWatchMode] or
+        [`RootWatchMode.poll`][watchfiles.RootWatchMode]).
+
+        The replacement watcher is built before the old one is dropped, and other roots are not
+        touched. On success the root is marked inactive until its new backend proves itself usable;
+        await [`wait_until_active`][watchfiles.WatchController.wait_until_active] to observe when
+        notifications flow again.
+        """
+        if mode not in (RootWatchMode.native, RootWatchMode.poll):
+            raise ValueError(f'mode must be {RootWatchMode.native!r} or {RootWatchMode.poll!r}, got {mode!r}')
+        return await self._require_manager().set_mode(str(path), mode)
+
+    async def use_polling(self, path: Path | str) -> RootStatus:
+        """Switch one root to directory polling; equivalent to `set_mode(path, RootWatchMode.poll)`."""
+        return await self.set_mode(path, RootWatchMode.poll)
+
+    async def use_native_notifications(self, path: Path | str) -> RootStatus:
+        """Switch one root back to native file notifications."""
+        return await self.set_mode(path, RootWatchMode.native)
+
+    async def pause_polling(self, path: Path | str) -> None:
+        """
+        Pause directory reads of a root that is polling.
+
+        The poll watcher thread is stopped until [`resume_polling`][watchfiles.WatchController.resume_polling]
+        is called, so the root produces no notifications meanwhile. Native watchers cannot be paused.
+        """
+        await self._require_manager().pause_polling(str(path))
+
+    async def resume_polling(self, path: Path | str) -> None:
+        """
+        Resume a paused polling root.
+
+        The new poll watcher takes a fresh directory snapshot, so the next scans deliver the net
+        additions, modifications and deletions that settled while reads were paused; intermediate
+        states that disappeared before the resume are not replayed.
+        """
+        await self._require_manager().resume_polling(str(path))
+
+    async def wait_until_active(self, path: Path | str, *, timeout: float | None = None) -> RootStatus:
+        """
+        Wait until the root's current backend has proven itself usable.
+
+        A root counts as active once either a change from it has been delivered after its last
+        switch/resume, or a full poll interval plus a scan has elapsed without backend errors
+        (in native mode, the watcher being constructed successfully counts immediately).
+
+        Args:
+            path: the watched root path.
+            timeout: maximum time to wait in seconds; `None` waits indefinitely.
+
+        Raises:
+            TimeoutError: if the root does not become active in time.
+        """
+        return await self._require_manager().wait_until_active(str(path), timeout=timeout)
+
+
+class MultiRootWatch:
+    """
+    Owns one `RustNotify` containing an independent watcher per root, one blocking watcher thread
+    per root feeding a queue, and the async loop that re-yields merged change sets to the
+    `awatch` subscriber. All mutation goes through `RustNotify`'s per-root methods so a switch on
+    one root never stops another root's watcher thread.
+    """
+
+    def __init__(
+        self,
+        paths: tuple[Path | str, ...],
+        *,
+        watch_filter: Callable[[Change, str], bool] | None,
+        debounce: int,
+        step: int,
+        stop_event: 'AnyEvent',
+        rust_timeout: int | None,
+        yield_on_timeout: bool,
+        debug: bool,
+        force_polling: bool,
+        poll_delay_ms: int,
+        recursive: bool,
+        ignore_permission_denied: bool,
+    ) -> None:
+        self._str_paths = tuple(str(p) for p in paths)
+        if len(set(self._str_paths)) != len(self._str_paths):
+            raise ValueError('awatch paths must be unique')
+        self._watch_filter = watch_filter
+        self._debounce = debounce
+        self._step = step
+        self._stop_event = stop_event
+        self._yield_on_timeout = yield_on_timeout
+        self._poll_delay_ms = poll_delay_ms
+
+        # short per-watcher timeout: even if one root's reads are paused, healthy roots are
+        # drained often. `0` means no timeout, so fall back to the default cap rather than
+        # busy-spinning the worker thread.
+        timeout = _calc_async_timeout(rust_timeout)
+        self._thread_timeout = min(timeout, 200) if timeout > 0 else 200
+
+        self._watcher = RustNotify(
+            list(self._str_paths),
+            debug,
+            force_polling,
+            poll_delay_ms,
+            recursive,
+            ignore_permission_denied,
+        )
+        self._queues: dict[str, queue.Queue[tuple[str, Any]]] = {p: queue.Queue() for p in self._str_paths}
+        self._threads: dict[str, threading.Thread] = {}
+        # thread-level shutdown, separate from the async `stop_event` so worker threads can
+        # block on it with a timeout
+        self._thread_stop = threading.Event()
+        # mode/paused state is owned by rust; `_active` tracks usability proven at runtime
+        self._active: dict[str, bool] = {p: True for p in self._str_paths}
+        self._lock = threading.Lock()
+        self._closed = False
+
+    async def __aenter__(self) -> 'Self':
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        # stop the blocking watch() calls via both stop events, then close the rust watchers
+        self._thread_stop.set()
+        self._stop_event.set()
+        for thread in self._threads.values():
+            thread.join(timeout=2 * (self._thread_timeout / 1000) + 1)
+        self._watcher.close()
+
+    def _start_thread(self, path: str) -> None:
+        thread = threading.Thread(
+            target=self._watch_loop,
+            args=(path,),
+            name=f'watchfiles-awatch-{path}',
+            daemon=True,
+        )
+        self._threads[path] = thread
+        thread.start()
+
+    def _watch_loop(self, path: str) -> None:
+        q = self._queues[path]
+        while not self._thread_stop.is_set():
+            try:
+                raw_changes = self._watcher.watch(self._debounce, self._step, self._thread_timeout, self._thread_stop)
+            except Exception as exc:  # noqa: BLE001 - forward any backend error to the async loop
+                q.put(('error', exc))
+                return
+            if raw_changes == 'stop':
+                return
+            if raw_changes == 'signal':
+                q.put(('error', RuntimeError('watch thread unexpectedly received a signal')))
+                return
+            if raw_changes == 'timeout':
+                q.put(('timeout', None))
+            else:
+                q.put(('changes', raw_changes))
+
+    async def __aiter__(self) -> AsyncGenerator[set[FileChange], None]:
+        for path in self._str_paths:
+            self._start_thread(path)
+        try:
+            while True:
+                if self._stop_event.is_set():
+                    return
+                # block off-loop so a paused root's empty queue cannot stall other roots
+                message = await anyio.to_thread.run_sync(self._next_message)
+                if message is None:
+                    return
+                path, kind, payload = message
+                if kind == 'error':
+                    raise payload
+                if kind == 'timeout':
+                    if self._yield_on_timeout:
+                        yield set()
+                    else:
+                        logger.debug('rust notify timeout on %s, continuing', path)
+                    continue
+                changes = _prep_changes(payload, self._watch_filter)
+                if changes:
+                    self._mark_active_from_changes(payload)
+                    _log_changes(changes)
+                    yield changes
+                else:
+                    logger.debug('all changes filtered out, raw_changes=%s', payload)
+        finally:
+            self.close()
+
+    def _next_message(self) -> 'QueueMessage | None':
+        """Round-robin drain of the per-root queues so every root gets serviced promptly."""
+        while not self._thread_stop.is_set():
+            for path, q in self._queues.items():
+                try:
+                    message = q.get_nowait()
+                except queue.Empty:
+                    continue
+                kind, payload = message
+                return path, kind, payload
+            if self._closed:
+                return None
+            self._thread_stop.wait(timeout=self._step / 1000)
+        return None
+
+    # -- runtime control, invoked from the controller via worker threads -----------------------
+
+    def _snapshot(self, path: str) -> RootStatus:
+        mode = self._watcher.watch_mode(path)
+        paused = self._watcher.is_polling_paused(path)
+        with self._lock:
+            active = self._active[path]
+        return RootStatus(path=path, mode=mode, paused=paused, active=active)
+
+    async def statuses(self) -> tuple[RootStatus, ...]:
+        snapshots = []
+        for path in self._str_paths:
+            snapshots.append(await anyio.to_thread.run_sync(self._snapshot, path))
+        return tuple(snapshots)
+
+    async def status(self, path: str) -> RootStatus:
+        self._check_path(path)
+        return await anyio.to_thread.run_sync(self._snapshot, path)
+
+    def _set_mode_sync(self, path: str, mode: str) -> RootStatus:
+        actual = self._watcher.set_watch_mode(path, mode == RootWatchMode.poll)
+        with self._lock:
+            # native mode is usable as soon as the watcher exists; polling proves itself on a scan
+            self._active[path] = actual == RootWatchMode.native
+        return self._snapshot(path)
+
+    async def set_mode(self, path: str, mode: str) -> RootStatus:
+        self._check_path(path)
+        return await anyio.to_thread.run_sync(self._set_mode_sync, path, mode)
+
+    def _pause_sync(self, path: str) -> None:
+        self._watcher.pause_polling(path)
+        with self._lock:
+            self._active[path] = False
+
+    async def pause_polling(self, path: str) -> None:
+        self._check_path(path)
+        await anyio.to_thread.run_sync(self._pause_sync, path)
+
+    def _resume_sync(self, path: str) -> RootStatus:
+        self._watcher.resume_polling(path)
+        with self._lock:
+            self._active[path] = False
+        return self._snapshot(path)
+
+    async def resume_polling(self, path: str) -> None:
+        self._check_path(path)
+        await anyio.to_thread.run_sync(self._resume_sync, path)
+
+    def _check_path(self, path: str) -> None:
+        if path not in self._queues:
+            raise ValueError(f'path {path!r} is not being watched by this awatch()')
+
+    def _mark_active_from_changes(self, raw_changes: set[tuple[int, str]]) -> None:
+        with self._lock:
+            for path in self._str_paths:
+                if not self._active[path] and any(
+                    changed == path or changed.startswith(path.rstrip('/') + '/') for _, changed in raw_changes
+                ):
+                    self._active[path] = True
+
+    async def wait_until_active(self, path: str, *, timeout: float | None) -> RootStatus:
+        self._check_path(path)
+        deadline = None if timeout is None else anyio.current_time() + timeout
+        # one poll interval plus one scan/step slop is enough for a healthy poll watcher to prove
+        # itself; native watchers report active immediately after construction
+        poll_probe = max(self._poll_delay_ms, self._step) / 1000 + self._step / 1000
+        while True:
+            status = await self.status(path)
+            if status.active:
+                return status
+            if status.mode == RootWatchMode.poll and not status.paused:
+                if deadline is not None and anyio.current_time() + poll_probe >= deadline:
+                    # wait out the caller's deadline instead of overrunning it with a full probe
+                    await anyio.sleep_until(deadline)
+                    status = await self.status(path)
+                    if status.active:
+                        return status
+                    raise TimeoutError(f'root {path!r} did not become active within {timeout} seconds')
+                # a full interval elapsed without backend errors: the scan worked
+                await anyio.sleep(poll_probe)
+                with self._lock:
+                    self._active[path] = True
+                return self._snapshot(path)
+            if deadline is not None and anyio.current_time() >= deadline:
+                raise TimeoutError(f'root {path!r} did not become active within {timeout} seconds')
+            await anyio.sleep(self._step / 1000)
 
 
 def _prep_changes(
